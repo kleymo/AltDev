@@ -7,8 +7,13 @@ import (
 	"altayCTF/internal/utils"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
+	"mime"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -16,6 +21,10 @@ import (
 
 // функция для создания заявки на соревнования
 func (h Handler) Create_team(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	var req models.TeamIntro
 	token := r.Header.Get("Authorization")
 	UserId, err := auth.GetUserId(token)
@@ -366,4 +375,104 @@ func (h Handler) ApprovedTeam(w http.ResponseWriter, r *http.Request) {
 			"event_id":  intro.EventId,
 		},
 	})
+}
+
+func (h Handler) UploadTeamPhoto(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	// 1. аутентификация — до чтения тела
+	token := r.Header.Get("Authorization")
+	userID, err := auth.GetUserId(token)
+	if err != nil {
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	// 2. лимит тела — до ParseMultipartForm
+	maxLoad := h.config.ImgMaxUploadMb * 1024 * 1024
+	maxBody := maxLoad + 1<<20 // запас на multipart-заголовки
+	r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+	if err := r.ParseMultipartForm(maxBody); err != nil {
+		http.Error(w, "файл слишком большой", http.StatusRequestEntityTooLarge)
+		return
+	}
+
+	introIDStr := r.FormValue("introId")
+	if introIDStr == "" {
+		http.Error(w, "introId is required", http.StatusBadRequest)
+		return
+	}
+	introID, err := strconv.Atoi(introIDStr)
+	if err != nil || introID <= 0 {
+		http.Error(w, "introId must be positive integer", http.StatusBadRequest)
+		return
+	}
+
+	file, header, err := r.FormFile("photo")
+	if err != nil {
+		http.Error(w, "photo is required", http.StatusBadRequest)
+		return
+	}
+	defer file.Close()
+
+	photoPath, err := h.UploadingUserPhoto(r.Context(), userID, introID, header)
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrIntroNotFound):
+			http.Error(w, "intro not found or not yours", http.StatusNotFound)
+		case errors.Is(err, utils.ErrFileTooLarge):
+			http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+		default:
+			log.Printf("upload team photo: %v", err)
+			http.Error(w, "upload error", http.StatusInternalServerError)
+		}
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	json.NewEncoder(w).Encode(map[string]any{
+		"success":  true,
+		"photoURL": h.config.ImgDefaultPath + "/" + photoPath,
+	})
+}
+
+func (h Handler) GetPhoto(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	name := strings.TrimPrefix(r.URL.Path, "/api/photo/")
+	if name == "" || strings.Contains(name, "/") || strings.Contains(name, "..") {
+		http.Error(w, "invalid name", http.StatusBadRequest)
+		return
+	}
+	ext := strings.ToLower(filepath.Ext(name))
+	switch ext {
+	case ".jpg", ".jpeg", ".png", ".webp", ".gif":
+	default:
+		http.Error(w, "invalid extension", http.StatusBadRequest)
+		return
+	}
+
+	full := filepath.Join(h.config.ImgDefaultPath, name)
+	f, err := os.Open(full)
+	if err != nil {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	defer f.Close()
+
+	st, err := f.Stat()
+	if err != nil || st.IsDir() {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+
+	w.Header().Set("Content-Type", mime.TypeByExtension(ext))
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	http.ServeContent(w, r, name, st.ModTime(), f)
 }

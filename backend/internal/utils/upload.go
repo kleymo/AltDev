@@ -2,7 +2,9 @@ package utils
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"image"
 	"io"
 	"mime/multipart"
 	"os"
@@ -13,59 +15,75 @@ import (
 	"github.com/google/uuid"
 )
 
-var allowedMimeTypes = map[string]bool{
-	"image/jpeg": true,
-	"image/png":  true,
-	"image/webp": true,
+var ErrFileTooLarge = errors.New("file too large")
+
+var allowedMimeTypes = map[string]string{
+	"image/jpeg": ".jpg",
+	"image/png":  ".png",
+	"image/webp": ".webp",
+	"image/gif":  ".gif", // если не нужна анимация — imaging возьмёт первый кадр
 }
 
 func UploadFile(header *multipart.FileHeader, uploadDir string, maxLoad int64) (string, error) {
 	if header.Size > maxLoad {
-		return "", fmt.Errorf("файл превышает лимит %d байт", maxLoad)
+		return "", fmt.Errorf("%w: %d > %d", ErrFileTooLarge, header.Size, maxLoad)
 	}
 
 	src, err := header.Open()
 	if err != nil {
-		return "", fmt.Errorf("не удалось открыть файл: %w", err)
+		return "", fmt.Errorf("open file: %w", err)
 	}
 	defer src.Close()
 
-	data, err := io.ReadAll(io.LimitReader(src, maxLoad))
+	// читаем maxLoad+1, чтобы поймать «файл больше заявленного»
+	data, err := io.ReadAll(io.LimitReader(src, maxLoad+1))
 	if err != nil {
-		return "", fmt.Errorf("ошибка чтения файла: %w", err)
+		return "", fmt.Errorf("read file: %w", err)
+	}
+	if int64(len(data)) > maxLoad {
+		return "", fmt.Errorf("%w: real size > %d", ErrFileTooLarge, maxLoad)
 	}
 
 	mtype := mimetype.Detect(data)
-	if !allowedMimeTypes[mtype.String()] {
-		return "", fmt.Errorf("недопустимый тип файла: %s", mtype.String())
+	ext, ok := allowedMimeTypes[mtype.String()]
+	if !ok {
+		return "", fmt.Errorf("unsupported file type: %s", mtype.String())
 	}
 
+	// проверка пикселей ДО полного decode (decompression bomb)
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return "", fmt.Errorf("not an image: %w", err)
+	}
+	if cfg.Width*cfg.Height > 40_000_000 {
+		return "", fmt.Errorf("image too large: %dx%d", cfg.Width, cfg.Height)
+	}
 	if _, err := imaging.Decode(bytes.NewReader(data)); err != nil {
-		return "", fmt.Errorf("файл поврежден или не является изображением")
+		return "", fmt.Errorf("corrupted image: %w", err)
 	}
 
-	if err := os.MkdirAll(uploadDir, 0755); err != nil {
-		return "", fmt.Errorf("не удалось создать директорию: %w", err)
+	if err := os.MkdirAll(uploadDir, 0o755); err != nil {
+		return "", fmt.Errorf("mkdir: %w", err)
 	}
 
-	ext := ""
-	switch mtype.String() {
-	case "image/jpeg":
-		ext = ".jpg"
-	case "image/png":
-		ext = ".png"
-	case "image/webp":
-		ext = ".webp"
-	default:
-		ext = filepath.Ext(header.Filename)
-	}
-
-	newFileName := uuid.New().String() + ext
+	newFileName := uuid.NewString() + ext
 	fullPath := filepath.Join(uploadDir, newFileName)
 
-	err = os.WriteFile(fullPath, data, 0644)
+	// атомарная запись
+	tmp, err := os.CreateTemp(uploadDir, ".tmp-*")
 	if err != nil {
-		return "", fmt.Errorf("ошибка при сохранении файла: %w", err)
+		return "", fmt.Errorf("create temp: %w", err)
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return "", fmt.Errorf("write temp: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return "", fmt.Errorf("close temp: %w", err)
+	}
+	if err := os.Rename(tmp.Name(), fullPath); err != nil {
+		return "", fmt.Errorf("rename: %w", err)
 	}
 
 	return newFileName, nil
