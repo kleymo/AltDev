@@ -124,7 +124,7 @@ type MyTeamIntro struct {
 	Email      string `json:"email"`
 	City       string `json:"city"`
 	Phone      string `json:"phone"`
-	PhotoURL   string `json:"PhotoURL"`
+	PhotoURL   string `json:"photo_key"`
 	EventId    int    `json:"event_id"`
 	EventName  string `json:"event_name"`
 	Status     string `json:"status"`
